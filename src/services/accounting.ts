@@ -21,13 +21,46 @@ export const balancetesService = {
       .getFullList({ filter: `empresa='${empresa}' && ano=${ano} && periodo='${periodo}'` })
     return list as unknown as BalanceteRecord[]
   },
-  /** Períodos distintos existentes no balancete ("2024-08"), mais recentes primeiro. */
+  /** Períodos distintos existentes no balancete ("Dez/25"), mais recentes primeiro. */
   async listPeriodos(): Promise<string[]> {
-    const list = await pb.collection('balancetes').getFullList({ fields: 'periodo' })
-    return Array.from(new Set(list.map((r) => (r as { periodo?: string }).periodo ?? '')))
-      .filter(Boolean)
-      .sort()
-      .reverse()
+    const list = await pb.collection('balancetes').getFullList({
+      fields: 'periodo,ano',
+      filter: "periodo!=''",
+    })
+    // Ordena por ano DESC e depois pela ordem real do mês (Dez=12 … Jan=1),
+    // nunca alfabeticamente ("Dez/25" viria antes de "Jan/25" numa ordenação textual).
+    const ORDEM_MES = [
+      'jan',
+      'fev',
+      'mar',
+      'abr',
+      'mai',
+      'jun',
+      'jul',
+      'ago',
+      'set',
+      'out',
+      'nov',
+      'dez',
+    ]
+    const vistos = new Map<string, { ano: number; mes: number }>()
+    for (const r of list) {
+      const rec = r as { periodo?: string; ano?: number }
+      const p = (rec.periodo ?? '').trim()
+      if (!p) continue
+      const mesIdx = ORDEM_MES.indexOf(p.slice(0, 3).toLowerCase())
+      const ano = Number(rec.ano) || 0
+      const prev = vistos.get(p)
+      if (!prev || ano > prev.ano) vistos.set(p, { ano, mes: mesIdx < 0 ? 0 : mesIdx })
+    }
+    return Array.from(vistos.entries())
+      .sort((a, b) => {
+        const ea = vistos.get(a[0])!
+        const eb = vistos.get(b[0])!
+        if (ea.ano !== eb.ano) return eb.ano - ea.ano
+        return eb.mes - ea.mes
+      })
+      .map(([p]) => p)
   },
   async create(data: Partial<BalanceteRecord>): Promise<BalanceteRecord> {
     return (await pb.collection('balancetes').create(data)) as unknown as BalanceteRecord

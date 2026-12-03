@@ -40,9 +40,10 @@ export const Balancete: React.FC = () => {
   const [deparaList, setDeparaList] = useState<DeParaRecord[]>([])
   const [loading, setLoading] = useState(true)
 
-  // Filtros
+  // Filtros — o período padrão é sempre o mais recente presente nos dados
   const [filtroEmpresa, setFiltroEmpresa] = useState<string>('TODAS')
-  const [filtroPeriodo, setFiltroPeriodo] = useState<string>('Dez/25')
+  const [filtroPeriodo, setFiltroPeriodo] = useState<string>('TODOS')
+  const [periodoJaDerivado, setPeriodoJaDerivado] = useState<boolean>(false)
   const [filtroBusca, setFiltroBusca] = useState<string>('')
   const [filtroLinhaBP, setFiltroLinhaBP] = useState<string>('TODAS')
   const [filtroLinhaDRE, setFiltroLinhaDRE] = useState<string>('TODAS')
@@ -76,10 +77,47 @@ export const Balancete: React.FC = () => {
     return Array.from(new Set(balancetes.map((b) => b.empresa))).filter(Boolean)
   }, [balancetes])
 
+  // Ordena os períodos do mais recente para o mais antigo (Dez/25 antes de Jan/25),
+  // usando o ano gravado no registro como critério principal.
   const periodosDisponiveis = useMemo(() => {
-    const pers = Array.from(new Set(balancetes.map((b) => b.periodo))).filter(Boolean)
-    return pers.length > 0 ? pers : ['Dez/25', 'Dez/24']
+    const ORDEM_MES = [
+      'jan',
+      'fev',
+      'mar',
+      'abr',
+      'mai',
+      'jun',
+      'jul',
+      'ago',
+      'set',
+      'out',
+      'nov',
+      'dez',
+    ]
+    const anoPorPeriodo = new Map<string, number>()
+    for (const b of balancetes) {
+      const p = (b.periodo ?? '').trim()
+      if (!p) continue
+      const ano = Number(b.ano) || 0
+      const prev = anoPorPeriodo.get(p)
+      if (prev === undefined || ano > prev) anoPorPeriodo.set(p, ano)
+    }
+    return Array.from(anoPorPeriodo.keys()).sort((a, b) => {
+      const difAno = (anoPorPeriodo.get(b) ?? 0) - (anoPorPeriodo.get(a) ?? 0)
+      if (difAno !== 0) return difAno
+      const ia = ORDEM_MES.indexOf(a.slice(0, 3).toLowerCase())
+      const ib = ORDEM_MES.indexOf(b.slice(0, 3).toLowerCase())
+      return ib - ia
+    })
   }, [balancetes])
+
+  // Deriva o período padrão dos dados (o mais recente), uma única vez após a carga
+  useEffect(() => {
+    if (!periodoJaDerivado && balancetes.length > 0 && periodosDisponiveis.length > 0) {
+      setFiltroPeriodo(periodosDisponiveis[0])
+      setPeriodoJaDerivado(true)
+    }
+  }, [balancetes, periodosDisponiveis, periodoJaDerivado])
 
   const linhasBPDisponiveis = useMemo(() => {
     return Array.from(new Set(balancetes.map((b) => b.linha_bp).filter(Boolean))) as string[]
