@@ -95,16 +95,28 @@ function parseValorBr(raw) {
   return isNaN(v) ? 0 : v
 }
 
-// Latim-1 → UTF-8: o CSV vem em ISO-8859-1 ("Descri��o"); String.fromCharCode
-// degrada acentos para mojibake, então refazemos a decodificação byte a byte
-// e depois normalizamos para a comparação de cabeçalhos.
+// Latim-1 → UTF-8, com múltiplas sequências (2, 3 e 4 bytes) e sinais de
+// continuação: cobre acentos, cedilhas, travessões e símbolos quando o corpo
+// chega como bytes UTF-8 lidos como latin-1 ("DescriÃ§Ã£o").
 function latin1ParaUtf8(raw) {
   var s = String(raw || '')
   var out = ''
   for (var i = 0; i < s.length; i++) {
     var c = s.charCodeAt(i)
-    if (c >= 0xc2 && c <= 0xf4 && i + 1 < s.length) {
-      // byte alto + continuação: junta dois bytes (UTF-8 decodificado como latin-1)
+    if (c >= 0xf0 && c <= 0xf4 && i + 3 < s.length) {
+      out += String.fromCharCode(
+        ((c & 0x07) << 18) |
+          ((s.charCodeAt(i + 1) & 0x3f) << 12) |
+          ((s.charCodeAt(i + 2) & 0x3f) << 6) |
+          (s.charCodeAt(i + 3) & 0x3f),
+      )
+      i += 3
+    } else if (c >= 0xe0 && c <= 0xef && i + 2 < s.length) {
+      out += String.fromCharCode(
+        ((c & 0x0f) << 12) | ((s.charCodeAt(i + 1) & 0x3f) << 6) | (s.charCodeAt(i + 2) & 0x3f),
+      )
+      i += 2
+    } else if (c >= 0xc2 && c <= 0xdf && i + 1 < s.length) {
       out += String.fromCharCode(((c & 0x1f) << 6) | (s.charCodeAt(i + 1) & 0x3f))
       i++
     } else if (c < 0x80) {
@@ -116,12 +128,29 @@ function latin1ParaUtf8(raw) {
   return out
 }
 
+// Detecta bytes UTF-8 que chegaram como latin-1 (mojibake "Ã§"/"Ã£"/"Âº" ...)
+// e refaz a decodificação; se o corpo já é texto UTF-8 válido, devolve como está.
+function decodificarCsv(raw) {
+  var s = String(raw || '')
+  if (s.length === 0) return s
+  if (/[\u00c3\u00c2][\u0080-\u00bf]/.test(s)) return latin1ParaUtf8(s)
+  if (s.indexOf('\ufffd') >= 0) {
+    // já veio com perda (U+FFFD): tenta mesmo assim pelo caminho latin-1,
+    // que recupera a acentuação quando o corpo era UTF-8 lido como latin-1
+    var reparado = latin1ParaUtf8(s)
+    var perdaOriginal = s.split('\ufffd').length - 1
+    var perdaReparada = reparado.split('\ufffd').length - 1
+    if (perdaReparada < perdaOriginal) return reparado
+  }
+  return s
+}
+
 function normalizarHeader(h) {
   var s = String(h || '')
     .trim()
     .toLowerCase()
     .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u0300-\u036f\ufffd]/g, '')
   return s.replace(/[^a-z0-9]/g, '')
 }
 
@@ -133,7 +162,7 @@ function findCol(headers, aliases) {
     var al = normalizarHeader(aliases[a])
     for (var k = 0; k < norm.length; k++) {
       if (!norm[k]) continue
-      if (norm[k] === al || norm[k].indexOf(al) === 0) return k
+      if (norm[k] === al || norm[k].indexOf(al) === 0 || al.indexOf(norm[k]) === 0) return k
     }
   }
   return -1
@@ -193,7 +222,7 @@ migrate(
     if (resDep.statusCode >= 400) {
       throw new Error('Falha ao baixar o De-Para (HTTP ' + resDep.statusCode + ')')
     }
-    var textoDep = latin1ParaUtf8(resDep.raw || '')
+    var textoDep = decodificarCsv(resDep.raw || '')
     if (textoDep.trim().length === 0) {
       throw new Error('Corpo vazio ao baixar o CSV do De-Para (raw e body vazios)')
     }
@@ -207,7 +236,8 @@ migrate(
     var sepDep = linhasDep[0].indexOf(';') >= 0 ? ';' : ','
     var headersDep = splitCsvLine(linhasDep[0], sepDep)
     var ixContaDep = findCol(headersDep, ['conta'])
-    var ixDescDep = findCol(headersDep, ['descricao'])
+    // variações por perda de acento na codificação: "Descrição" → "descricao"/"descrio"
+    var ixDescDep = findCol(headersDep, ['descricao', 'descrio', 'descri', 'historico'])
     var ixBpDep = findCol(headersDep, ['linhabp', 'linhadr'])
     var ixDreDep = findCol(headersDep, ['linhadr'])
     var ixGrupoDep = findCol(headersDep, ['grupobp'])
@@ -280,7 +310,7 @@ migrate(
     if (resBal.statusCode >= 400) {
       throw new Error('Falha ao baixar o Balancete (HTTP ' + resBal.statusCode + ')')
     }
-    var textoBal = latin1ParaUtf8(resBal.raw || '')
+    var textoBal = decodificarCsv(resBal.raw || '')
     if (textoBal.trim().length === 0) {
       throw new Error('Corpo vazio ao baixar o CSV do Balancete (raw e body vazios)')
     }
@@ -296,9 +326,11 @@ migrate(
     var headersBal = splitCsvLine(linhasBal[0], sepBal)
     var ixEmp = findCol(headersBal, ['empresa'])
     var ixContaBal = findCol(headersBal, ['conta'])
-    var ixDescBal = findCol(headersBal, ['descricao'])
+    // variações por perda de acento na codificação: "Descrição" → "descricao"/"descrio"
+    var ixDescBal = findCol(headersBal, ['descricao', 'descrio', 'descri', 'historico'])
     var ixAno = findCol(headersBal, ['ano', 'exercicio'])
-    var ixPer = findCol(headersBal, ['periodo', 'competencia', 'mes'])
+    // "Período" sem acento perdido pode virar "perido"; também "Mês" → "mes"
+    var ixPer = findCol(headersBal, ['periodo', 'perido', 'competencia', 'mes', 'mesano'])
     var ixSalIni = findCol(headersBal, ['saldo inicial', 'saldo anterior', 'saldoinicial'])
     var ixDeb = findCol(headersBal, ['debitos', 'debito'])
     var ixCred = findCol(headersBal, ['creditos', 'credito'])
