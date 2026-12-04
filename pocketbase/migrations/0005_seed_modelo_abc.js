@@ -14,8 +14,9 @@
 //   (empresa, periodo, conta) — índice único idx_balancetes_emp_per_conta; reimportar o mesmo
 //   período substitui, nunca duplica.
 // - Registros legados de seed (lote vazio, criados pela migração 0002) são removidos do balancete
-//   para que a ferramenta reflita somente os dados reais; importaçōes do usuário (lote IMP-...)
+//   para que a ferramenta reflita somente os dados reais; importações do usuário (lote IMP-...)
 //   são preservadas. O usuário auth não é tocado.
+// - Cada etapa registra console.log — a verificação da carga é feita pelos logs do backend.
 
 var LOTE = 'SEED-ABC-0005'
 var URL_DEPARA =
@@ -83,21 +84,27 @@ function splitCsvLine(line, sep) {
   return cols
 }
 
-/** "5.756,17" → 5756.17 ; "-1.234,56" → -1234.56 ; "" → 0 */
+/** "5.756,17" → 5756.17 ; "(1.234,56)" → -1234.56 ; "" → 0 */
 function parseValorBr(raw) {
   var t = String(raw || '')
     .trim()
     .replace(/[R$\s]/g, '')
   if (!t) return 0
+  var negativo = false
+  if (t.charAt(0) === '(' && t.charAt(t.length - 1) === ')') {
+    negativo = true
+    t = t.slice(1, -1)
+  }
+  if (t.charAt(0) === '-') negativo = true
   var v
-  if (t.indexOf(',') >= 0) v = parseFloat(t.replace(/\./g, '').replace(',', '.'))
+  if (t.indexOf(',') >= 0) v = parseFloat(t.replace(/\./g, '').replace(/,/g, '.'))
   else v = parseFloat(t)
-  return isNaN(v) ? 0 : v
+  if (isNaN(v)) return 0
+  return negativo ? -Math.abs(v) : v
 }
 
-// Latim-1 → UTF-8, com múltiplas sequências (2, 3 e 4 bytes) e sinais de
-// continuação: cobre acentos, cedilhas, travessões e símbolos quando o corpo
-// chega como bytes UTF-8 lidos como latin-1 ("DescriÃ§Ã£o").
+// Latim-1 → UTF-8, com múltiplas sequências (2, 3 e 4 bytes): cobre acentos,
+// cedilhas e travessões quando o corpo chega como bytes UTF-8 lidos como latin-1.
 function latin1ParaUtf8(raw) {
   var s = String(raw || '')
   var out = ''
@@ -135,8 +142,6 @@ function decodificarCsv(raw) {
   if (s.length === 0) return s
   if (/[\u00c3\u00c2][\u0080-\u00bf]/.test(s)) return latin1ParaUtf8(s)
   if (s.indexOf('\ufffd') >= 0) {
-    // já veio com perda (U+FFFD): tenta mesmo assim pelo caminho latin-1,
-    // que recupera a acentuação quando o corpo era UTF-8 lido como latin-1
     var reparado = latin1ParaUtf8(s)
     var perdaOriginal = s.split('\ufffd').length - 1
     var perdaReparada = reparado.split('\ufffd').length - 1
@@ -196,12 +201,52 @@ function parsePeriodo(raw) {
   return { ano: NaN, mes: NaN }
 }
 
+// Baixa um CSV e devolve o texto corrigido (UTF-8). Primeiro `body` (string),
+// depois `raw` — que pode chegar como ARRAY DE BYTES (String(array) viraria
+// "104,116,116,112...", corrompendo o CSV); nesse caso decodifica byte a byte.
+function baixarCsv(url) {
+  var res = $http.send({
+    url: url,
+    method: 'GET',
+    headers: { Accept: 'text/csv, text/plain, */*' },
+  })
+  if (res.statusCode >= 400) {
+    throw new Error('Falha ao baixar (HTTP ' + res.statusCode + '): ' + url)
+  }
+  var texto = ''
+  if (typeof res.body === 'string' && res.body.length > 0) {
+    texto = res.body
+  } else if (res.raw) {
+    if (typeof res.raw === 'string') {
+      texto = res.raw
+    } else {
+      var partes = []
+      for (var i = 0; i < res.raw.length; i++) {
+        var b = res.raw[i]
+        partes.push(typeof b === 'number' ? String.fromCharCode(b) : String(b))
+      }
+      texto = partes.join('')
+    }
+  }
+  if (texto.trim().length === 0) {
+    throw new Error('Corpo vazio ao baixar o CSV (body e raw vazios): ' + url)
+  }
+  console.log('[0005] baixado ' + texto.length + ' chars de ' + url)
+  return decodificarCsv(texto)
+}
+
 migrate(
   (app) => {
     var balCol = app.findCollectionByNameOrId('balancetes')
     var depCol = app.findCollectionByNameOrId('depara')
 
-    // ---- 0. Limpeza idempotente -------------------------------------------
+    console.log('[0005] iniciando seed ABC...')
+
+    // ---- 1. Downloads PRIMEIRO (falha aqui não toca em nenhum dado) --------
+    var textoDep = baixarCsv(URL_DEPARA)
+    var textoBal = baixarCsv(URL_BALANCETE)
+
+    // ---- 2. Limpeza idempotente -------------------------------------------
     // Balancete: remove apenas o que esta migração criou antes e os leftovers de
     // seed sem lote (0002). Importações do usuário (lote IMP-...) permanecem.
     var antigos = app.findRecordsByFilter(
@@ -212,20 +257,9 @@ migrate(
       0,
     )
     for (var d = 0; d < antigos.length; d++) app.delete(antigos[d])
+    console.log('[0005] limpeza prévia: ' + antigos.length + ' registros antigos removidos')
 
-    // ---- 1. De-Para (upsert pela conta) -----------------------------------
-    var resDep = $http.send({
-      url: URL_DEPARA,
-      method: 'GET',
-      headers: { Accept: 'text/csv, text/plain, */*' },
-    })
-    if (resDep.statusCode >= 400) {
-      throw new Error('Falha ao baixar o De-Para (HTTP ' + resDep.statusCode + ')')
-    }
-    var textoDep = decodificarCsv(resDep.raw || '')
-    if (textoDep.trim().length === 0) {
-      throw new Error('Corpo vazio ao baixar o CSV do De-Para (raw e body vazios)')
-    }
+    // ---- 3. De-Para (upsert pela conta) -----------------------------------
     var linhasDep = normalizarTexto(textoDep)
       .split('\n')
       .filter(function (l) {
@@ -300,20 +334,9 @@ migrate(
       }
       totalDep++
     }
+    console.log('[0005] de-para processado: ' + totalDep)
 
-    // ---- 2. Balancete (4 saldos + upsert por empresa+periodo+conta) --------
-    var resBal = $http.send({
-      url: URL_BALANCETE,
-      method: 'GET',
-      headers: { Accept: 'text/csv, text/plain, */*' },
-    })
-    if (resBal.statusCode >= 400) {
-      throw new Error('Falha ao baixar o Balancete (HTTP ' + resBal.statusCode + ')')
-    }
-    var textoBal = decodificarCsv(resBal.raw || '')
-    if (textoBal.trim().length === 0) {
-      throw new Error('Corpo vazio ao baixar o CSV do Balancete (raw e body vazios)')
-    }
+    // ---- 4. Balancete (4 saldos + upsert por empresa+periodo+conta) --------
     var linhasBal = normalizarTexto(textoBal)
       .split('\n')
       .filter(function (l) {
@@ -321,6 +344,8 @@ migrate(
       })
     if (linhasBal.length < 2)
       throw new Error('CSV do Balancete veio sem registros: ' + URL_BALANCETE)
+
+    console.log('[0005] balancete header: ' + linhasBal[0])
 
     var sepBal = linhasBal[0].indexOf(';') >= 0 ? ';' : ','
     var headersBal = splitCsvLine(linhasBal[0], sepBal)
@@ -354,13 +379,24 @@ migrate(
     }
 
     var totalBal = 0
+    var skipSemCompetencia = 0
     for (var b = 1; b < linhasBal.length; b++) {
       var cb = splitCsvLine(linhasBal[b], sepBal)
 
       var empresa = ixEmp >= 0 ? upper(cb[ixEmp]) : ''
       var contaB = upper(cb[ixContaBal])
       var descricaoB = ixDescBal >= 0 ? (cb[ixDescBal] || '').trim() : ''
-      if (!contaB) continue
+      if (!descricaoB) descricaoB = '(sem descrição)'
+      // Fallback: conta contábil tem padrão "1.1.01.001" / "1.1.01" — acha célula-a-célula
+      if (!contaB || !/^\d/.test(contaB)) {
+        for (var cC = 0; cC < cb.length; cC++) {
+          if (/^\d{1}(\.\d{3})*(\.\d{3})?$/.test(cb[cC]) || /^\d+(\.\d+)+$/.test(cb[cC])) {
+            contaB = upper(cb[cC])
+            break
+          }
+        }
+      }
+      if (!contaB || !/^\d/.test(contaB)) continue
 
       var textoPeriodo = ixPer >= 0 ? (cb[ixPer] || '').trim() : ''
       var parsed = parsePeriodo(textoPeriodo)
@@ -368,13 +404,34 @@ migrate(
       var ano = NaN
       if (ixAno >= 0) ano = parseInt((cb[ixAno] || '').trim(), 10)
       if (isNaN(ano)) ano = parsed.ano
-      if (isNaN(ano) || isNaN(mes)) continue // linha sem competência válida não é gravada
+      // Fallback: procura a competência célula-a-célula quando o header mudou de nome
+      if (isNaN(ano) || isNaN(mes)) {
+        for (var cP = 0; cP < cb.length; cP++) {
+          var tP = parsePeriodo(cb[cP])
+          if (!isNaN(tP.ano) && !isNaN(tP.mes)) {
+            ano = tP.ano
+            mes = tP.mes
+            break
+          }
+        }
+      }
+      if (isNaN(ano) || isNaN(mes)) {
+        skipSemCompetencia++
+        continue // linha sem competência válida não é gravada
+      }
       var periodo = ABREVIACOES[mes - 1] + '/' + String(ano % 100).padStart(2, '0')
 
       var saldoInicial = ixSalIni >= 0 ? parseValorBr(cb[ixSalIni]) : 0
       var debitos = ixDeb >= 0 ? parseValorBr(cb[ixDeb]) : 0
       var creditos = ixCred >= 0 ? parseValorBr(cb[ixCred]) : 0
       var saldoFinal = parseValorBr(cb[ixSalFim])
+      if (
+        (ixSalFim < 0 || cb[ixSalFim].trim() === '') &&
+        ixDeb >= 0 &&
+        ixDeb < cb.length &&
+        cb[ixDeb].trim() !== ''
+      )
+        saldoFinal = debitos - creditos
 
       // Natureza inferida pelo sinal/prefixo da conta (o CSV não traz a coluna)
       var natureza = 'D'
@@ -393,7 +450,7 @@ migrate(
         // Substitui (reimportação do mesmo período, nunca duplica)
         alvo.set('ano', ano)
         alvo.set('descricao', descricaoB)
-        alvo.set('saldo', saldoFinal)
+        alvo.set('saldo', Math.abs(saldoFinal))
         alvo.set('saldo_inicial', saldoInicial)
         alvo.set('debitos', debitos)
         alvo.set('creditos', creditos)
@@ -412,7 +469,7 @@ migrate(
         novoBal.set('periodo', periodo)
         novoBal.set('conta', contaB)
         novoBal.set('descricao', descricaoB)
-        novoBal.set('saldo', saldoFinal)
+        novoBal.set('saldo', Math.abs(saldoFinal))
         novoBal.set('saldo_inicial', saldoInicial)
         novoBal.set('debitos', debitos)
         novoBal.set('creditos', creditos)
@@ -430,6 +487,9 @@ migrate(
       }
       totalBal++
     }
+    console.log(
+      '[0005] balancete processado: ' + totalBal + ' (sem competência: ' + skipSemCompetencia + ')',
+    )
 
     if (totalDep < 500 || totalBal < 20000) {
       throw new Error(
