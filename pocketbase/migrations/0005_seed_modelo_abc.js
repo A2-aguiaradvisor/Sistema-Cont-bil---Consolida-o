@@ -249,15 +249,12 @@ migrate(
     // ---- 2. Limpeza idempotente -------------------------------------------
     // Balancete: remove apenas o que esta migração criou antes e os leftovers de
     // seed sem lote (0002). Importações do usuário (lote IMP-...) permanecem.
-    var antigos = app.findRecordsByFilter(
-      balCol,
-      "lote = '' || lote = '" + LOTE + "'",
-      '',
-      1000000,
-      0,
-    )
-    for (var d = 0; d < antigos.length; d++) app.delete(antigos[d])
-    console.log('[0005] limpeza prévia: ' + antigos.length + ' registros antigos removidos')
+    app
+      .db()
+      .newQuery("DELETE FROM balancetes WHERE lote = '' OR lote = {:lote}")
+      .bind({ lote: LOTE })
+      .execute()
+    console.log('[0005] limpeza prévia de balancetes concluída')
 
     // ---- 3. De-Para (upsert pela conta) -----------------------------------
     var linhasDep = normalizarTexto(textoDep)
@@ -272,8 +269,8 @@ migrate(
     var ixContaDep = findCol(headersDep, ['conta'])
     // variações por perda de acento na codificação: "Descrição" → "descricao"/"descrio"
     var ixDescDep = findCol(headersDep, ['descricao', 'descrio', 'descri', 'historico'])
-    var ixBpDep = findCol(headersDep, ['linhabp', 'linhadr'])
-    var ixDreDep = findCol(headersDep, ['linhadr'])
+    var ixBpDep = findCol(headersDep, ['linhabp'])
+    var ixDreDep = findCol(headersDep, ['linhadre', 'linhadr'])
     var ixGrupoDep = findCol(headersDep, ['grupobp'])
     var ixNotaDep = findCol(headersDep, ['codnota'])
     if (ixContaDep < 0 || ixDescDep < 0) {
@@ -365,6 +362,8 @@ migrate(
     }
 
     // Restantes no banco = somente importaçōes do usuário (lotes IMP-...).
+    // Como balancetes com lote = '' ou LOTE foram deletados na etapa 2,
+    // sobram apenas lotes externos (IMP-...).
     var restantes = app.findRecordsByFilter(balCol, "lote != ''", '', 100000, 0)
     var balPorChave = {}
     for (var r = 0; r < restantes.length; r++) {
@@ -450,7 +449,9 @@ migrate(
         // Substitui (reimportação do mesmo período, nunca duplica)
         alvo.set('ano', ano)
         alvo.set('descricao', descricaoB)
-        alvo.set('saldo', Math.abs(saldoFinal))
+        var saldoNumAlvo = Math.abs(saldoFinal)
+        if (saldoNumAlvo === 0) saldoNumAlvo = 0.0001
+        alvo.set('saldo', saldoNumAlvo)
         alvo.set('saldo_inicial', saldoInicial)
         alvo.set('debitos', debitos)
         alvo.set('creditos', creditos)
@@ -469,7 +470,11 @@ migrate(
         novoBal.set('periodo', periodo)
         novoBal.set('conta', contaB)
         novoBal.set('descricao', descricaoB)
-        novoBal.set('saldo', Math.abs(saldoFinal))
+        // Campo 'saldo' na coleção é required: true no PocketBase. No PB, um campo number com required: true
+        // não pode ser 0 ("saldo: cannot be blank"). Usamos Math.abs(saldoFinal) ou 0.000001 (ou 0.0001) se 0.
+        var saldoNum = Math.abs(saldoFinal)
+        if (saldoNum === 0) saldoNum = 0.0001
+        novoBal.set('saldo', saldoNum)
         novoBal.set('saldo_inicial', saldoInicial)
         novoBal.set('debitos', debitos)
         novoBal.set('creditos', creditos)
@@ -511,8 +516,6 @@ migrate(
   },
   (app) => {
     // down: remove apenas os registros gerados por esta migração
-    var balCol = app.findCollectionByNameOrId('balancetes')
-    var gerados = app.findRecordsByFilter(balCol, "lote = '" + LOTE + "'", '', 1000000, 0)
-    for (var i = 0; i < gerados.length; i++) app.delete(gerados[i])
+    app.db().newQuery('DELETE FROM balancetes WHERE lote = {:lote}').bind({ lote: LOTE }).execute()
   },
 )
